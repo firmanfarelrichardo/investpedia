@@ -1,0 +1,970 @@
+import React, { Component, useState, useEffect, useCallback, useRef, Suspense, lazy } from "react";
+// Context Autentikasi & RBAC + Watchlist Personal
+import { AuthProvider } from "./context/AuthContext";
+import { WatchlistProvider } from "./context/WatchlistContext";
+import { stocksApi } from "./services/apiClient";
+
+// Layout Components
+import AppHeader from "./components/layout/AppHeader";
+import { Idx80TickerTapeBar } from "./components/ui/stock-market-tracker-chart";
+import EduSimShell from "./components/edusim/EduSimShell";
+
+// Search Components (TradingView Style)
+import SearchModal from "./components/search/SearchModal";
+
+// Feature / View Components (Landing & Dashboard dimuat langsung, view sekunder di-lazy load untuk performa bundle)
+import LandingPage from "./components/landing/LandingPage";
+import DashboardView from "./components/dashboard/DashboardView";
+const StockDetailCard = lazy(() => import("./components/stock-detail/StockDetailCard"));
+const StockTableView = lazy(() => import("./components/views/StockTableView"));
+const WatchlistView = lazy(() => import("./components/views/WatchlistView"));
+const ComparisonView = lazy(() => import("./components/views/ComparisonView"));
+const MarketSentimentPage = lazy(() => import("./components/market/MarketSentimentPage"));
+const AdminDashboardPage = lazy(() => import("./components/admin/AdminDashboardPage"));
+const AdminLoginPage = lazy(() => import("./components/admin/AdminLoginPage"));
+const UserLearningPage = lazy(() => import("./components/learning/UserLearningPage"));
+const AiFinancialAssistantPage = lazy(() => import("./components/ai-assistant/AiFinancialAssistantPage"));
+const VirtualTradingPage = lazy(() => import("./components/virtual-trading/VirtualTradingPage"));
+const VirtualPortfolioPage = lazy(() => import("./components/portfolio/VirtualPortfolioPage"));
+const PortfolioHealthPage = lazy(() => import("./components/portfolio/PortfolioHealthPage"));
+const DcaSimulatorPage = lazy(() => import("./components/simulation/DcaSimulatorPage"));
+const HistoricalSimulatorPage = lazy(() => import("./components/simulation/HistoricalSimulatorPage"));
+
+const THEME_STORAGE_KEY = "investpedia_theme";
+const VALID_RANGES = new Set(["1d", "1mo", "3mo", "1y", "5y", "max"]);
+const VALID_DETAIL_TABS = new Set(["all", "pillars", "statements", "compare", "glossary", "news"]);
+
+const TAB_TO_PATH = {
+  landing: "/",
+  dashboard: "/dashboard",
+  market: "/market",
+  screener: "/screener",
+  "category-table": "/kategori",
+  komparasi: "/komparasi",
+  watchlist: "/watchlist",
+  portofolio: "/portofolio",
+  "portfolio-health": "/portfolio/health",
+  simulasi: "/simulasi",
+  "simulasi-dca": "/simulasi/dca",
+  "simulasi-historis": "/simulasi/historis",
+  dca: "/simulasi/dca",
+  learning: "/learn",
+  ai: "/ai",
+  admin: "/admin",
+  login: "/login",
+};
+
+const getInitialDarkMode = () => {
+  if (typeof window === "undefined") return true;
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light") return false;
+    if (saved === "dark") return true;
+  } catch {
+    // Abaikan kegagalan baca localStorage
+  }
+  return true;
+};
+
+const parseRouteFromLocation = () => {
+  const fallback = {
+    tab: "landing",
+    symbol: "BBCA",
+    range: "1y",
+    detailSubTab: "all",
+    sector: "ALL",
+    compareSymbols: [],
+    learningView: "auto",
+    lessonSlug: null,
+    quizModuleId: null,
+    authMode: "login",
+  };
+  if (typeof window === "undefined") return fallback;
+
+  const pathname = window.location.pathname || "/";
+  const lowerPath = pathname.toLowerCase().replace(/\/+$/, "") || "/";
+  const params = new URLSearchParams(window.location.search);
+
+  // Halaman Detail Saham: /saham/BBCA atau /stock/BBCA
+  const stockMatch = pathname.match(/^\/(?:saham|stock)\/([a-zA-Z0-9.-]+)/i);
+  if (stockMatch) {
+    const rawSymbol = decodeURIComponent(stockMatch[1]).trim().toUpperCase();
+    const rawRange = params.get("range");
+    const rawSubTab = params.get("tab");
+    return {
+      tab: "stock-detail",
+      symbol: rawSymbol || "BBCA",
+      range: VALID_RANGES.has(rawRange) ? rawRange : "1y",
+      detailSubTab: VALID_DETAIL_TABS.has(rawSubTab) ? rawSubTab : "all",
+      sector: "ALL",
+      compareSymbols: [],
+    };
+  }
+
+  if (lowerPath === "/dashboard") {
+    return { ...fallback, tab: "dashboard" };
+  }
+  if (lowerPath === "/admin" || lowerPath.startsWith("/admin/")) {
+    return { ...fallback, tab: "admin" };
+  }
+  if (lowerPath === "/login" || lowerPath === "/register") {
+    const authMode =
+      lowerPath === "/register" || params.get("mode") === "register"
+        ? "register"
+        : "login";
+    return { ...fallback, tab: "login", authMode };
+  }
+  if (lowerPath === "/screener" || lowerPath === "/kategori") {
+    const sector = params.get("sector") || "ALL";
+    return {
+      ...fallback,
+      tab: lowerPath === "/kategori" ? "category-table" : "screener",
+      sector,
+    };
+  }
+  if (lowerPath === "/watchlist") return { ...fallback, tab: "watchlist" };
+  if (lowerPath === "/market") return { ...fallback, tab: "market" };
+  if (lowerPath === "/komparasi") {
+    const rawSyms = params.get("symbols") || "";
+    const compareSymbols = rawSyms
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+      .slice(0, 4);
+    return { ...fallback, tab: "komparasi", compareSymbols };
+  }
+  if (lowerPath === "/portfolio/health" || lowerPath === "/portofolio/health") {
+    return { ...fallback, tab: "portfolio-health" };
+  }
+  if (lowerPath === "/portofolio" || lowerPath === "/portfolio") {
+    return { ...fallback, tab: "portofolio" };
+  }
+  if (lowerPath === "/simulasi/dca") return { ...fallback, tab: "simulasi-dca" };
+  if (lowerPath === "/simulasi/historis") return { ...fallback, tab: "simulasi-historis" };
+  if (lowerPath === "/simulasi") return { ...fallback, tab: "simulasi" };
+  if (lowerPath === "/learn/catalog" || lowerPath === "/learning/catalog") {
+    return {
+      ...fallback,
+      tab: "learning",
+      learningView: "catalog",
+      lessonSlug: null,
+    };
+  }
+  if (lowerPath === "/learn/dashboard" || lowerPath === "/learning/dashboard") {
+    return {
+      ...fallback,
+      tab: "learning",
+      learningView: "dashboard",
+      lessonSlug: null,
+      quizModuleId: null,
+    };
+  }
+  const quizMatch = pathname.match(/^\/(?:learn|learning)\/quiz\/([^/?#]+)\/?$/i);
+  if (quizMatch) {
+    return {
+      ...fallback,
+      tab: "learning",
+      learningView: "quiz",
+      lessonSlug: null,
+      quizModuleId: decodeURIComponent(quizMatch[1]).trim() || null,
+    };
+  }
+  const learnMatch = pathname.match(/^\/(?:learn|learning)\/([^/?#]+)\/?$/i);
+  if (learnMatch) {
+    return {
+      ...fallback,
+      tab: "learning",
+      learningView: "lesson",
+      lessonSlug: decodeURIComponent(learnMatch[1]).trim() || null,
+      quizModuleId: null,
+    };
+  }
+  if (lowerPath === "/learn" || lowerPath === "/learning") {
+    return {
+      ...fallback,
+      tab: "learning",
+      learningView: "auto",
+      lessonSlug: null,
+      quizModuleId: null,
+    };
+  }
+  if (lowerPath === "/ai") return { ...fallback, tab: "ai" };
+
+  return fallback;
+};
+
+const buildUrlFromRoute = (route) => {
+  if (route.tab === "stock-detail") {
+    const sym = encodeURIComponent((route.symbol || "BBCA").toUpperCase());
+    const params = new URLSearchParams();
+    if (route.range && route.range !== "1y") params.set("range", route.range);
+    if (route.detailSubTab && route.detailSubTab !== "all") params.set("tab", route.detailSubTab);
+    const qs = params.toString();
+    return `/saham/${sym}${qs ? `?${qs}` : ""}`;
+  }
+
+  if (route.tab === "screener" || route.tab === "category-table") {
+    const basePath = route.tab === "category-table" ? "/kategori" : "/screener";
+    const params = new URLSearchParams();
+    if (route.sector && route.sector !== "ALL") params.set("sector", route.sector);
+    const qs = params.toString();
+    return `${basePath}${qs ? `?${qs}` : ""}`;
+  }
+
+  if (route.tab === "komparasi") {
+    const syms = Array.isArray(route.compareSymbols)
+      ? route.compareSymbols.filter(Boolean).slice(0, 4)
+      : [];
+    return syms.length > 0 ? `/komparasi?symbols=${encodeURIComponent(syms.join(","))}` : "/komparasi";
+  }
+
+  if (route.tab === "learning") {
+    if (route.learningView === "quiz" && route.quizModuleId) {
+      return `/learn/quiz/${encodeURIComponent(route.quizModuleId)}`;
+    }
+    if (route.lessonSlug) {
+      return `/learn/${encodeURIComponent(route.lessonSlug)}`;
+    }
+    if (route.learningView === "catalog") {
+      return "/learn/catalog";
+    }
+    if (route.learningView === "dashboard") {
+      return "/learn/dashboard";
+    }
+    return "/learn";
+  }
+
+  if (route.tab === "login") {
+    return route.authMode === "register" ? "/login?mode=register" : "/login";
+  }
+
+  return TAB_TO_PATH[route.tab] || "/";
+};
+
+class RouteErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: "" };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, errorMessage: error?.message || "Terjadi kesalahan saat menampilkan halaman." };
+  }
+
+  componentDidCatch(error, info) {
+    console.error("RouteErrorBoundary menangkap error halaman:", error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="max-w-lg mx-auto my-12 p-6 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-[#0f1014] text-center space-y-3">
+          <h2 className="text-base font-bold text-zinc-900 dark:text-white">
+            Gagal Memuat Halaman
+          </h2>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            {this.state.errorMessage}
+          </p>
+          <div className="flex items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, errorMessage: "" })}
+              className="px-4 py-2 rounded-lg text-xs font-semibold bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 cursor-pointer"
+            >
+              Coba Lagi
+            </button>
+            {this.props.onBackToDashboard && (
+              <button
+                type="button"
+                onClick={this.props.onBackToDashboard}
+                className="px-4 py-2 rounded-lg text-xs font-semibold border border-zinc-200 dark:border-white/10 text-zinc-700 dark:text-zinc-300 cursor-pointer"
+              >
+                Ke Dashboard
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState(getInitialDarkMode);
+  const [route, setRoute] = useState(parseRouteFromLocation);
+  const routeRef = useRef(route);
+  const authReturnRouteRef = useRef(null);
+  const [showSearchModal, setShowSearchModal] = useState(false);
+  const [stockData, setStockData] = useState(null);
+  const [candles, setCandles] = useState([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const lastRetryRef = useRef(0);
+  const loadedSymbolRef = useRef(null);
+  const loadedHistoryKeyRef = useRef(null);
+
+  const activeTab = route.tab;
+  const selectedSymbol = route.symbol;
+  const timeRange = route.range;
+  const detailSubTab = route.detailSubTab;
+  const tableSector = route.sector;
+
+  const commitRoute = useCallback((updaterOrNext, { replace = false } = {}) => {
+    const current = routeRef.current;
+    const nextRoute =
+      typeof updaterOrNext === "function" ? updaterOrNext(current) : updaterOrNext;
+    routeRef.current = nextRoute;
+    setRoute(nextRoute);
+
+    if (typeof window !== "undefined") {
+      const targetUrl = buildUrlFromRoute(nextRoute);
+      const currentUrl = window.location.pathname + window.location.search;
+      if (currentUrl !== targetUrl) {
+        if (replace) {
+          window.history.replaceState(nextRoute, "", targetUrl);
+        } else {
+          window.history.pushState(nextRoute, "", targetUrl);
+        }
+      }
+    }
+  }, []);
+
+  const handleRequireAuth = useCallback(
+    (mode = "login", options = null) => {
+      const current = routeRef.current;
+      if (options?.returnRoute) {
+        authReturnRouteRef.current = options.returnRoute;
+      } else if (
+        current &&
+        current.tab !== "login" &&
+        current.tab !== "landing" &&
+        current.tab !== "admin"
+      ) {
+        authReturnRouteRef.current = current;
+      } else if (current?.tab === "landing") {
+        authReturnRouteRef.current = null;
+      }
+
+      commitRoute((prev) => ({
+        ...prev,
+        tab: "login",
+        authMode: mode === "register" ? "register" : "login",
+      }));
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    },
+    [commitRoute]
+  );
+
+  // Sinkronisasi seluruh tab menu dengan URL agar refresh & tombol Back/Forward browser akurat
+  const setActiveTab = useCallback(
+    (nextTab) => {
+      if (nextTab === "login") {
+        handleRequireAuth("login");
+        return;
+      }
+      commitRoute((prev) => ({
+        ...prev,
+        tab: nextTab,
+        sector: nextTab === "screener" ? "ALL" : prev.sector,
+        learningView: nextTab === "learning" ? "auto" : prev.learningView,
+        lessonSlug: nextTab === "learning" ? null : prev.lessonSlug,
+        quizModuleId: nextTab === "learning" ? null : prev.quizModuleId,
+      }));
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    },
+    [commitRoute, handleRequireAuth]
+  );
+
+  // Mendukung tombol Back / Forward browser
+  useEffect(() => {
+    function handlePopState() {
+      const parsed = parseRouteFromLocation();
+      routeRef.current = parsed;
+      setRoute(parsed);
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  // Perbarui judul tab browser sesuai halaman aktif
+  useEffect(() => {
+    const titleMap = {
+      "stock-detail": `${selectedSymbol} - Analisis Saham | Investpedia`,
+      screener: "Stock Screener | Investpedia",
+      "category-table": `${tableSector && tableSector !== "ALL" ? tableSector : "Semua Sektor"} | Investpedia`,
+      watchlist: "Watchlist | Investpedia",
+      market: "Market & Sentiment | Investpedia",
+      komparasi: "Stock Comparison | Investpedia",
+      portofolio: "Portfolio | Investpedia",
+      "portfolio-health": "Portfolio Health Score | Investpedia",
+      simulasi: "Simulasi | Investpedia",
+      "simulasi-dca": "Simulasi DCA | Investpedia",
+      "simulasi-historis": "Backtest Historis | Investpedia",
+      learning:
+        route.learningView === "quiz" && route.quizModuleId
+          ? "Evaluasi Kuis | Investpedia"
+          : "Learning | Investpedia",
+      ai: "AI Assistant | Investpedia",
+      admin: "Portal Admin | Investpedia",
+      login: route.authMode === "register" ? "Daftar Akun | Investpedia" : "Masuk Portal | Investpedia",
+      dashboard: "Dashboard Pasar | Investpedia",
+      landing: "Investpedia — Analisis Fundamental & Edukasi Saham IDX",
+    };
+    document.title = titleMap[activeTab] || "Investpedia";
+  }, [activeTab, route.authMode, route.learningView, route.quizModuleId, selectedSymbol, tableSector]);
+
+  // Set dark class pada root HTML & simpan preferensi tema agar bertahan saat refresh
+  useEffect(() => {
+    if (darkMode) {
+      document.documentElement.classList.add("dark");
+    } else {
+      document.documentElement.classList.remove("dark");
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, darkMode ? "dark" : "light");
+    } catch {
+      // Abaikan kegagalan tulis localStorage
+    }
+  }, [darkMode]);
+
+  const toggleDarkMode = () => {
+    setDarkMode((prev) => !prev);
+  };
+
+  // Global keyboard shortcut Cmd+K / Ctrl+K untuk membuka pencarian saham
+  useEffect(() => {
+    function handleGlobalShortcut(e) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearchModal((prev) => !prev);
+      }
+    }
+    window.addEventListener("keydown", handleGlobalShortcut);
+    return () => window.removeEventListener("keydown", handleGlobalShortcut);
+  }, []);
+
+  // Fetch Quote & Candlestick secara paralel saat emiten berubah;
+  // Saat hanya timeRange berubah, hanya muat ulang histori candle tanpa me-remount seluruh halaman detail.
+  useEffect(() => {
+    if (activeTab !== "stock-detail") return;
+    let isMounted = true;
+    const isRetry = lastRetryRef.current !== retryCount;
+    const isSymbolSwitch = loadedSymbolRef.current !== selectedSymbol || isRetry;
+    const historyKey = `${selectedSymbol}:${timeRange}`;
+    const isHistoryNeeded =
+      isSymbolSwitch || loadedHistoryKeyRef.current !== historyKey;
+
+    if (!isSymbolSwitch && !isHistoryNeeded) return;
+
+    if (isRetry) {
+      lastRetryRef.current = retryCount;
+    }
+
+    async function loadStockData() {
+      if (isSymbolSwitch) {
+        setIsLoading(true);
+        setLoadError(null);
+      }
+
+      try {
+        if (isSymbolSwitch) {
+          const [quoteJson, histJson] = await Promise.all([
+            stocksApi.getQuote(selectedSymbol),
+            stocksApi.getHistory(selectedSymbol, timeRange),
+          ]);
+
+          if (!isMounted) return;
+
+          if (quoteJson.success) {
+            setStockData(quoteJson.data);
+            loadedSymbolRef.current = selectedSymbol;
+          } else {
+            setLoadError(quoteJson.message || "Gagal memuat data quote.");
+          }
+
+          if (histJson.success) {
+            setCandles(histJson.data.candles || []);
+            loadedHistoryKeyRef.current = historyKey;
+          }
+        } else {
+          const histJson = await stocksApi.getHistory(selectedSymbol, timeRange);
+          if (isMounted && histJson.success) {
+            setCandles(histJson.data.candles || []);
+            loadedHistoryKeyRef.current = historyKey;
+          }
+        }
+      } catch (err) {
+        console.error("Gagal memuat data saham:", err);
+        if (isMounted && isSymbolSwitch) {
+          setLoadError(err?.message || "Koneksi ke backend gagal. Pastikan backend aktif.");
+        }
+      } finally {
+        if (isMounted && isSymbolSwitch) {
+          setIsLoading(false);
+        }
+      }
+    }
+
+    loadStockData();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [activeTab, selectedSymbol, timeRange, retryCount]);
+
+  // Aksi memilih saham dari Search Modal, Watchlist, Screener, atau Carousel Dashboard
+  const handleSelectFromAnywhere = useCallback(
+    (symbol) => {
+      const normalized = String(symbol || "BBCA").trim().toUpperCase();
+      setShowSearchModal(false);
+      commitRoute((prev) => ({
+        tab: "stock-detail",
+        symbol: normalized,
+        range: "1y",
+        detailSubTab: "all",
+        sector: prev.sector,
+      }));
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    },
+    [commitRoute]
+  );
+
+  // Sinkronisasi timeframe chart ke URL (replaceState agar tidak memenuhi riwayat Back)
+  const handleRangeChange = useCallback(
+    (nextRange) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          range: VALID_RANGES.has(nextRange) ? nextRange : "1y",
+        }),
+        { replace: true }
+      );
+    },
+    [commitRoute]
+  );
+
+  // Sinkronisasi sub-tab modul analisis ke URL
+  const handleDetailSubTabChange = useCallback(
+    (nextSubTab) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          detailSubTab: VALID_DETAIL_TABS.has(nextSubTab) ? nextSubTab : "all",
+        }),
+        { replace: true }
+      );
+    },
+    [commitRoute]
+  );
+
+  // Aksi membuka tabel kategori dari Glass Folder Cards
+  const handleOpenCategoryTable = useCallback(
+    (sector = "ALL") => {
+      commitRoute((prev) => ({
+        ...prev,
+        tab: "category-table",
+        sector: sector || "ALL",
+      }));
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    },
+    [commitRoute]
+  );
+
+  // Aksi membuka halaman Stock Comparison dengan daftar emiten terpilih dari Screener
+  const handleCompareStocks = useCallback(
+    (symbols = []) => {
+      const cleaned = (Array.isArray(symbols) ? symbols : [])
+        .map((s) => String(s || "").trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 4);
+      commitRoute((prev) => ({
+        ...prev,
+        tab: "komparasi",
+        compareSymbols: cleaned,
+      }));
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    },
+    [commitRoute]
+  );
+
+  return (
+    <AuthProvider onRequireAuth={handleRequireAuth}>
+      <WatchlistProvider>
+        <div
+          className={`min-h-screen overflow-x-clip ${
+            darkMode ? "dark bg-[#080808] text-[#F5F5F5]" : "bg-white text-slate-900"
+          } transition-colors duration-200 flex flex-col`}
+        >
+        {activeTab === "landing" ? (
+          <LandingPage
+            onNavigateTab={setActiveTab}
+            onSelectStock={handleSelectFromAnywhere}
+            onOpenSearch={() => setShowSearchModal(true)}
+            onOpenLearningCatalog={() => {
+              commitRoute((prev) => ({
+                ...prev,
+                tab: "learning",
+                learningView: "catalog",
+                lessonSlug: null,
+                quizModuleId: null,
+              }));
+              if (typeof window !== "undefined") {
+                window.scrollTo({ top: 0, behavior: "instant" });
+              }
+            }}
+            onOpenLearningLesson={(slug) =>
+              commitRoute((prev) => ({
+                ...prev,
+                tab: "learning",
+                learningView: slug ? "lesson" : "auto",
+                lessonSlug: slug || null,
+                quizModuleId: null,
+              }))
+            }
+            darkMode={darkMode}
+            toggleDarkMode={toggleDarkMode}
+          />
+        ) : activeTab === "login" ? (
+          <Suspense
+            fallback={
+              <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#080808] flex items-center justify-center text-xs text-slate-500">
+                Memuat Halaman Login...
+              </div>
+            }
+          >
+            <AdminLoginPage
+              initialMode={route.authMode || "login"}
+              onModeChange={(nextMode) =>
+                commitRoute(
+                  (prev) => ({
+                    ...prev,
+                    tab: "login",
+                    authMode: nextMode === "register" ? "register" : "login",
+                  }),
+                  { replace: true }
+                )
+              }
+              onLoginSuccess={(loggedUser) => {
+                const pending = authReturnRouteRef.current;
+                authReturnRouteRef.current = null;
+                if (loggedUser?.role === "ADMIN") {
+                  setActiveTab("admin");
+                } else if (pending) {
+                  commitRoute(pending, { replace: true });
+                } else {
+                  setActiveTab("dashboard");
+                }
+              }}
+              onBackToDashboard={() => {
+                const pending = authReturnRouteRef.current;
+                authReturnRouteRef.current = null;
+                if (pending) {
+                  commitRoute(pending, { replace: true });
+                } else {
+                  setActiveTab("landing");
+                }
+              }}
+            />
+          </Suspense>
+        ) : activeTab === "admin" ? (
+          <Suspense
+            fallback={
+              <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#080808] flex items-center justify-center text-xs text-slate-500">
+                Memuat Portal Administrator...
+              </div>
+            }
+          >
+            <AdminDashboardPage
+              onBackToDashboard={() => setActiveTab("dashboard")}
+              darkMode={darkMode}
+              toggleDarkMode={toggleDarkMode}
+            />
+          </Suspense>
+        ) : activeTab === "learning" &&
+          route.learningView === "quiz" &&
+          Boolean(route.quizModuleId) ? (
+          <RouteErrorBoundary
+            key={`learning-quiz:${route.quizModuleId}`}
+            onBackToDashboard={() => setActiveTab("learning")}
+          >
+            <Suspense
+              fallback={
+                <div className="min-h-screen bg-slate-50 dark:bg-[#080808] flex items-center justify-center text-xs text-slate-500">
+                  Memuat Halaman Evaluasi Kuis...
+                </div>
+              }
+            >
+              <UserLearningPage
+                defaultOpenAi={false}
+                learningView={route.learningView}
+                initialLessonSlug={route.lessonSlug}
+                initialQuizModuleId={route.quizModuleId}
+                returnLessonSlug={route.returnLessonSlug || null}
+                darkMode={darkMode}
+                onToggleDarkMode={toggleDarkMode}
+                onOpenFullAiChat={() => setActiveTab("ai")}
+                onLearningRouteChange={({ view, lessonSlug, quizModuleId }, options) =>
+                  commitRoute(
+                    (prev) => ({
+                      ...prev,
+                      tab: "learning",
+                      learningView:
+                        view ||
+                        (quizModuleId
+                          ? "quiz"
+                          : lessonSlug
+                            ? "lesson"
+                            : "auto"),
+                      lessonSlug: lessonSlug || null,
+                      quizModuleId: quizModuleId || null,
+                      returnLessonSlug: quizModuleId
+                        ? prev.lessonSlug || prev.returnLessonSlug || null
+                        : null,
+                    }),
+                    options
+                  )
+                }
+              />
+            </Suspense>
+          </RouteErrorBoundary>
+        ) : (
+          <>
+            {/* Header Utama Aplikasi Sesuai 9 Menu PRD + Pintasan Portal Admin */}
+            <AppHeader
+              activeTab={activeTab}
+              setActiveTab={setActiveTab}
+              onOpenSearch={() => setShowSearchModal(true)}
+              darkMode={darkMode}
+              toggleDarkMode={toggleDarkMode}
+            />
+
+            {/* Running Ticker Tape IDX80 Lebar Penuh dari Ujung Kiri sampai Kanan Tepat di Bawah Header */}
+            <Idx80TickerTapeBar className="w-full" />
+
+            {/* Konten Halaman (khusus AI Assistant & Modul Edukasi/Simulasi dibuat full-bleed agar kanvas blueprint membentang penuh) */}
+            <main
+              className={
+                activeTab === "ai" ||
+                activeTab === "learning" ||
+                activeTab === "simulasi" ||
+                activeTab === "simulasi-dca" ||
+                activeTab === "simulasi-historis" ||
+                activeTab === "dca" ||
+                activeTab === "portofolio" ||
+                activeTab === "portfolio-health"
+                  ? "flex-1 w-full max-w-full p-0"
+                  : "flex-1 max-w-full sm:max-w-[98%] mx-auto w-full px-3 sm:px-4 lg:px-6 py-4 sm:py-6"
+              }
+            >
+              <RouteErrorBoundary
+                key={`${activeTab}:${selectedSymbol}`}
+                onBackToDashboard={() => setActiveTab("dashboard")}
+              >
+                <Suspense
+                  fallback={
+                    <div className="p-6 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#0c0e14] animate-pulse h-80" />
+                  }
+                >
+                {/* ========================================================
+                    1. DASHBOARD: Kartu Geser Saham (Carousel / Slider)
+                    ======================================================== */}
+                {activeTab === "dashboard" && (
+                  <DashboardView
+                    onSelectStock={handleSelectFromAnywhere}
+                    onOpenCategoryTable={handleOpenCategoryTable}
+                  />
+                )}
+
+                {/* ========================================================
+                    2. STOCK DETAIL: Analisis Mendalam Emiten Terpilih
+                    ======================================================== */}
+                {activeTab === "stock-detail" && (
+                  <div className="space-y-6">
+                    <StockDetailCard
+                      stockData={stockData}
+                      candles={candles}
+                      range={timeRange}
+                      onRangeChange={handleRangeChange}
+                      subTab={detailSubTab}
+                      onSubTabChange={handleDetailSubTabChange}
+                      onCompareStocks={handleCompareStocks}
+                      onSelectStock={handleSelectFromAnywhere}
+                      isDarkMode={darkMode}
+                      isLoading={isLoading}
+                      error={loadError}
+                      onRetry={() => {
+                        loadedSymbolRef.current = null;
+                        loadedHistoryKeyRef.current = null;
+                        setRetryCount((prev) => prev + 1);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* ========================================================
+                    4. STOCK TABLE VIEW / SCREENER
+                    ======================================================== */}
+                {(activeTab === "category-table" || activeTab === "screener") && (
+                  <StockTableView
+                    key={`screener-${tableSector}`}
+                    initialSector={tableSector}
+                    onSelectStock={handleSelectFromAnywhere}
+                    onCompareStocks={handleCompareStocks}
+                  />
+                )}
+
+                {/* ========================================================
+                    5. WATCHLIST VIEW
+                    ======================================================== */}
+                {activeTab === "watchlist" && (
+                  <WatchlistView
+                    onSelectStock={handleSelectFromAnywhere}
+                    onBrowseCatalog={() => handleOpenCategoryTable("ALL")}
+                    onCompareStocks={handleCompareStocks}
+                  />
+                )}
+
+                {/* ========================================================
+                    6. STOCK COMPARISON (PERBANDINGAN MULTI-EMITEN 2–4 SAHAM)
+                    ======================================================== */}
+                {activeTab === "komparasi" && (
+                  <ComparisonView
+                    initialSymbols={route.compareSymbols}
+                    onSymbolsChange={(nextSymbols) =>
+                      commitRoute(
+                        (prev) => ({
+                          ...prev,
+                          tab: "komparasi",
+                          compareSymbols: nextSymbols,
+                        }),
+                        { replace: true }
+                      )
+                    }
+                    onSelectStock={handleSelectFromAnywhere}
+                    isDarkMode={darkMode}
+                  />
+                )}
+
+                {/* ========================================================
+                    7. GLOBAL MARKET & SENTIMENT (/market)
+                    ======================================================== */}
+                {activeTab === "market" && (
+                  <MarketSentimentPage
+                    onSelectStock={handleSelectFromAnywhere}
+                    onOpenSectorScreener={handleOpenCategoryTable}
+                    onCompareStocks={handleCompareStocks}
+                    onOpenScreener={() => setActiveTab("screener")}
+                    isDarkMode={darkMode}
+                  />
+                )}
+
+                {activeTab === "portofolio" && (
+                  <EduSimShell transitionKey="portofolio">
+                    <VirtualPortfolioPage
+                      onSelectStock={handleSelectFromAnywhere}
+                      onOpenSimulation={() => setActiveTab("simulasi")}
+                      onOpenHealthScore={() => setActiveTab("portfolio-health")}
+                      onNavigateTab={setActiveTab}
+                    />
+                  </EduSimShell>
+                )}
+
+                {activeTab === "portfolio-health" && (
+                  <EduSimShell transitionKey="portfolio-health">
+                    <PortfolioHealthPage
+                      onBackToPortfolio={() => setActiveTab("portofolio")}
+                      onNavigateTab={setActiveTab}
+                    />
+                  </EduSimShell>
+                )}
+
+                {activeTab === "simulasi" && (
+                  <EduSimShell transitionKey="simulasi">
+                    <VirtualTradingPage
+                      onSelectStock={handleSelectFromAnywhere}
+                      onNavigateTab={setActiveTab}
+                    />
+                  </EduSimShell>
+                )}
+                {(activeTab === "simulasi-dca" || activeTab === "dca") && (
+                  <EduSimShell transitionKey="simulasi-dca">
+                    <DcaSimulatorPage onNavigateTab={setActiveTab} />
+                  </EduSimShell>
+                )}
+                {activeTab === "simulasi-historis" && (
+                  <EduSimShell transitionKey="simulasi-historis">
+                    <HistoricalSimulatorPage onNavigateTab={setActiveTab} />
+                  </EduSimShell>
+                )}
+
+                {activeTab === "learning" && (
+                  <EduSimShell transitionKey={`learning:${route.learningView}:${route.lessonSlug || ""}:${route.quizModuleId || ""}`}>
+                    <UserLearningPage
+                      defaultOpenAi={false}
+                      learningView={route.learningView}
+                      initialLessonSlug={route.lessonSlug}
+                      initialQuizModuleId={route.quizModuleId}
+                      returnLessonSlug={route.returnLessonSlug || null}
+                      darkMode={darkMode}
+                      onToggleDarkMode={toggleDarkMode}
+                      onOpenFullAiChat={() => setActiveTab("ai")}
+                      onLearningRouteChange={({ view, lessonSlug, quizModuleId }, options) =>
+                        commitRoute(
+                          (prev) => ({
+                            ...prev,
+                            tab: "learning",
+                            learningView:
+                              view ||
+                              (quizModuleId
+                                ? "quiz"
+                                : lessonSlug
+                                  ? "lesson"
+                                  : "landing"),
+                            lessonSlug: lessonSlug || null,
+                            quizModuleId: quizModuleId || null,
+                            returnLessonSlug: quizModuleId
+                              ? prev.lessonSlug || prev.returnLessonSlug || null
+                              : null,
+                          }),
+                          options
+                        )
+                      }
+                    />
+                  </EduSimShell>
+                )}
+
+                {activeTab === "ai" && (
+                  <AiFinancialAssistantPage
+                    onSelectStock={handleSelectFromAnywhere}
+                  />
+                )}
+                </Suspense>
+              </RouteErrorBoundary>
+            </main>
+          </>
+        )}
+
+        {/* TradingView Style Search Modal */}
+        <SearchModal
+          isOpen={showSearchModal}
+          onClose={() => setShowSearchModal(false)}
+          onSelectStock={handleSelectFromAnywhere}
+          darkMode={darkMode}
+        />
+        </div>
+      </WatchlistProvider>
+    </AuthProvider>
+  );
+}
